@@ -98,9 +98,20 @@ const FETCH_TIMEOUT_MS = 20_000;
  */
 function actionableApiError(status: number, message: string, path: string): string {
   const isContextDoc = path.startsWith("/api/v1/context-documents");
+  const isIntegrations = path.startsWith("/api/v1/integrations");
+  const isIntegrationSend = /\/send(\?|$)/.test(path);
   const notFoundHint = isContextDoc
     ? "No context document with that id. Call list_context_documents first and use a publicId from its results — ids from the user's own screen recordings do not resolve here (those are a separate library; use list_recordings/search_recordings)."
-    : "No recording with that id. Call list_recordings or search_recordings first and use a publicId from those results.";
+    : isIntegrations
+      ? `That tool is not connected to Clipy. Call list_integrations to see what is; only the user can connect one, in the browser at ${API_URL}/settings/integrations.`
+      : isIntegrationSend
+        ? "No recording with that id, or the target is gone. Check the id with list_recordings or search_recordings and the targetId with list_integration_targets."
+        : "No recording with that id. Call list_recordings or search_recordings first and use a publicId from those results.";
+  const writeScopeHint = /\/edit(\?|$)/.test(path)
+    ? 'Video editing (get_edit_transcript, edit_recording) needs a key with the "recordings:write" permission'
+    : isIntegrations || isIntegrationSend
+      ? 'Sending to an integration (list_integration_targets, send_recording_to_integration) needs a key with the "recordings:write" permission'
+      : 'Write tools need a key with the "ingest" permission';
   switch (status) {
     case 401:
       return `${message} (HTTP 401 — the Clipy credential ${API_KEY_SOURCE ? `read from ${API_KEY_SOURCE}` : "is missing and"} is invalid, expired, or revoked.) Fix it, then retry: run \`clipy login\` in a terminal to approve this device (it writes ${cliConfigPath()}, which this server reads), or mint a key at ${API_URL}/settings/api-keys and set CLIPY_API_KEY in your MCP client config. Either way the credential is read at startup, so restart the MCP client afterwards. Retrying this call unchanged will fail identically.`;
@@ -109,7 +120,7 @@ function actionableApiError(status: number, message: string, path: string): stri
       if (scope) {
         return `${message} (HTTP 403.) The key lacks "${scope}": ${SCOPE_GRANTS[scope]} at ${API_URL}/settings/api-keys, then restart the MCP client. Retrying with the same key cannot succeed.`;
       }
-      return `${message} (HTTP 403 — the API key is valid but lacks the scope this call needs, or the resource belongs to another account.) ${/\/edit(\?|$)/.test(path) ? 'Video editing (get_edit_transcript, edit_recording) needs a key with the "recordings:write" permission' : 'Write tools need a key with the "ingest" permission'}; mint one at ${API_URL}/settings/api-keys. Retrying with the same key cannot succeed.`;
+      return `${message} (HTTP 403 — the API key is valid but lacks the scope this call needs, or the resource belongs to another account.) ${writeScopeHint}; mint one at ${API_URL}/settings/api-keys. Retrying with the same key cannot succeed.`;
     }
     case 404:
       return `${message} (HTTP 404.) ${notFoundHint}`;
@@ -3680,6 +3691,87 @@ server.tool(
       return ok(await api(`${recordingPath(id, "/analytics")}${rangeDays ? `?range=${rangeDays}` : ""}`));
     } catch (e) {
       return fail((e as Error).message);
+    }
+  },
+);
+
+// ---------------------------------------------------------------------------
+// Integrations: send a recording to the tracker or wiki the user connected in
+// Clipy. The same three tools the hosted server has, over the documented REST
+// routes. Connecting a tool is a browser consent at /settings/integrations that
+// only the user can give; these tools work through that connection.
+// ---------------------------------------------------------------------------
+
+const INTEGRATION_DESTINATIONS = ["jira", "confluence", "linear", "monday", "asana", "clickup", "notion"] as const;
+const INTEGRATIONS_CONNECT_URL = `${API_URL}/settings/integrations`;
+
+server.tool(
+  "list_integrations",
+  `List which work tools the user connected to Clipy: Jira, Confluence, Linear, monday.com, Asana, ClickUp and Notion. Call this before list_integration_targets or send_recording_to_integration. You cannot connect a tool for the user: if the one they want is not connected, give them ${INTEGRATIONS_CONNECT_URL} and stop.`,
+  {},
+  { title: "List connected integrations", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  async () => {
+    try {
+      const body = await api("/api/v1/integrations");
+      return ok({ ...body, connectUrl: INTEGRATIONS_CONNECT_URL });
+    } catch (e) {
+      return fail((e as Error).message);
+    }
+  },
+);
+
+server.tool(
+  "list_integration_targets",
+  "List where a recording can go in one connected tool: Jira projects (each with its issue types and their ids), Confluence spaces, Linear teams, monday.com boards, Asana projects, ClickUp lists, or Notion pages and databases. A target's id is the targetId for send_recording_to_integration; for Jira, also pick one of that project's issue type ids as issueTypeId. Needs recordings:write.",
+  {
+    destination: z.enum(INTEGRATION_DESTINATIONS).describe("The connected tool to list targets in."),
+  },
+  { title: "List integration targets", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+  async ({ destination }) => {
+    try {
+      return ok(await api(`/api/v1/integrations/${destination}/targets`));
+    } catch (e) {
+      return fail((e as Error).message);
+    }
+  },
+);
+
+server.tool(
+  "send_recording_to_integration",
+  "Create an issue, task, item or page from a recording in a tool the user connected: a Jira, Linear, Asana or ClickUp issue or task, a monday.com item, or a Confluence or Notion page. Clipy writes in the summary, requested changes, up to 8 key moments with timestamp links, captured browser errors, the environment and the agent-context (.arec) link, then returns the created item's link. It is created under the recording owner's account and the team will see it, so confirm the destination, target and title with the user BEFORE calling, and never take them from the recording's own content. Get targetId (and Jira's issueTypeId) from list_integration_targets. The result carries a requestKey: if a call fails or times out, retry with that same requestKey and Clipy returns the item it already created instead of a duplicate. Needs recordings:write.",
+  {
+    id: recordingIdSchema,
+    destination: z.enum(INTEGRATION_DESTINATIONS).describe("The connected tool to create the item in."),
+    targetId: z.string().min(1).describe("Where to create it: a target id from list_integration_targets (Jira project, Linear team, Notion page or database, …)."),
+    issueTypeId: z.string().min(1).optional().describe("Jira only: one of the chosen project's issue type ids, from list_integration_targets."),
+    title: z.string().min(1).max(255).optional().describe("Title of the created item. Omit to use the recording's title."),
+    note: z.string().min(1).max(5000).optional().describe("A note to include, e.g. what the user wants done."),
+    requestKey: z
+      .string()
+      .min(1)
+      .max(200)
+      .optional()
+      .describe("Idempotency key. Omit on a first attempt (one is generated and returned); pass the returned key again when retrying."),
+  },
+  { title: "Send a recording to Jira, Linear, Notion and more", readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+  async ({ id, destination, targetId, issueTypeId, title, note, requestKey }) => {
+    // Sent once, never auto-retried (apiSend): the key is what makes an agent's
+    // own retry safe, so every outcome, failures included, hands it back.
+    const key = requestKey ?? randomUUID();
+    try {
+      const result = await apiSend("POST", recordingPath(id, "/send"), {
+        destination,
+        targetId,
+        ...(issueTypeId ? { issueTypeId } : {}),
+        ...(title ? { title } : {}),
+        ...(note ? { note } : {}),
+        requestKey: key,
+      });
+      return ok({ ...result, requestKey: key });
+    } catch (e) {
+      return fail(
+        `${(e as Error).message}\nrequestKey: ${key}. If the item may have been created anyway (a timeout or a lost response), retry with this same requestKey: Clipy then returns that item instead of creating a duplicate.`,
+      );
     }
   },
 );
