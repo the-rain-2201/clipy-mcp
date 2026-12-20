@@ -70,10 +70,12 @@ Hand the link to your agent:
 You:    Turn this bug-report recording into a Linear ticket:
         https://clipy.online/video/3kelcef8wo8h
 
-Agent:  get_recording     status, duration, transcript and summary status
-        get_summary       TL;DR, key points, action items
-        get_transcript    the full timestamped transcript and plaintext
-        get_key_moments   timestamps, captions and click coordinates
+Agent:  get_recording                  status, duration, transcript and summary status
+        get_summary                    TL;DR, key points, action items
+        get_transcript                 the full timestamped transcript and plaintext
+        get_key_moments                timestamps, captions and click coordinates
+        list_integration_targets       the Linear teams it can go to
+        send_recording_to_integration  the issue, with summary, key moments and errors
 ```
 
 The full list is under [Tools](#tools). This is a
@@ -88,7 +90,8 @@ The read tools need the `recordings:read` scope, which every key gets by default
 write tools (`record`, the session tools `start_recording`, `add_marker`, `add_chapter`,
 `stop_recording` and `abort_recording`, and `replace_transcript`) also need the key to
 carry the `ingest` scope ("Record & upload"), which the server enforces.
-`get_edit_transcript` and `edit_recording` need the `recordings:write` scope. A
+`get_edit_transcript` and `edit_recording` need the `recordings:write` scope, as do
+`list_integration_targets` and `send_recording_to_integration`. A
 `recordings:read`-only key can read every recording you can open but cannot create,
 modify, or delete anything.
 
@@ -216,6 +219,9 @@ support@clipy.online.
 | `list_comments` | The comment thread: timestamped comments, replies, resolved state. Author names only (needs `comments:read`). |
 | `add_comment` | Comment at a moment or reply, as the key's owner. Everyone in the thread is notified (needs `comments:write`). |
 | `get_analytics` | Views, unique viewers, completion and who watched (needs `analytics:read`). Free accounts get the totals only. |
+| `list_integrations` | Which work tools the user connected to Clipy: Jira, Confluence, Linear, monday.com, Asana, ClickUp, Notion. Only the user can connect one, at `/settings/integrations`. |
+| `list_integration_targets` | Where a recording can go in one connected tool: Jira projects with their issue types, Confluence spaces, Linear teams, monday.com boards, Asana projects, ClickUp lists, Notion pages and databases (needs `recordings:write`). |
+| `send_recording_to_integration` | **Turn a recording into an issue, task or page** in a connected tool, with the summary, requested changes, key moments with timestamp links, captured errors and the agent-context link. Created as the recording's owner, so confirm the destination and title with the user first. Retry with the returned `requestKey` and Clipy hands back the item it already made instead of a duplicate (needs `recordings:write`). |
 | `upload_video` | Upload a WebM, MP4 or QuickTime `.mov` from this machine and get its share and agent-context links (needs `ingest`). |
 | `delete_recording` | **Permanently** delete a recording. `confirm` must repeat the id (needs `recordings:delete`, from `clipy login --allow-delete`). |
 | `replace_transcript` | **Replace a recording's transcript** with text you author (needs the `ingest` scope). Call `get_transcript` first and pass its `revision`; stale replacements are rejected instead of overwriting a concurrent edit. The summary regenerates automatically. Marked as agent-edited, never passed off as speech-to-text. |
