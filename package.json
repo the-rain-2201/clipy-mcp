@@ -39,7 +39,7 @@
     "build": "tsc",
     "prepublishOnly": "npm run build",
     "start": "node dist/index.js",
-    "test": "npm run build && node scripts/agent-readiness.test.mjs && node scripts/arec-range.test.mjs && node scripts/browser-diagnostics.test.mjs && node scripts/library-tools.test.mjs"
+    "test": "npm run build && node scripts/agent-readiness.test.mjs && node scripts/arec-range.test.mjs && node scripts/browser-diagnostics.test.mjs && node scripts/library-tools.test.mjs && node scripts/read-tools.test.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.12.0",

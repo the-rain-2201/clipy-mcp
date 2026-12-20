@@ -1065,10 +1065,13 @@ function firstLine(message: string | undefined): string {
 
 /** Race a promise against a timeout so a hung page.evaluate can't wedge a mark. */
 function withTimeout<T>(p: Promise<T>, ms: number, message: string): Promise<T> {
-  return Promise.race([
-    p,
-    new Promise<T>((_, reject) => setTimeout(() => reject(new Error(message)), ms)),
-  ]);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<T>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(message)), ms);
+  });
+  // Clear the timer once the race settles so every mark/title read doesn't
+  // leave a stray 2–15s timer behind.
+  return Promise.race([p, timeout]).finally(() => clearTimeout(timer));
 }
 
 interface OpenedCapture {
@@ -1679,7 +1682,10 @@ server.tool(
             hint: "Not ready yet. Call wait_for_artifacts again to keep waiting.",
           });
         }
-        await sleep(10_000);
+        // Never sleep past the deadline: timeoutSeconds is capped at 55 to stay
+        // under MCP clients' 60s tool timeout, and a full 10s nap taken with 1s
+        // left would overrun it. Waking at the deadline buys one last poll.
+        await sleep(Math.min(10_000, Math.max(0, deadline - Date.now())));
       }
     } catch (e) {
       return fail((e as Error).message);
@@ -1728,10 +1734,23 @@ server.tool(
           return fail(`Failed to download video (HTTP ${res.status}).`);
         }
         // Stream to disk so large recordings don't buffer fully in memory.
-        await pipeline(
-          Readable.fromWeb(res.body as Parameters<typeof Readable.fromWeb>[0]),
-          createWriteStream(dest),
-        );
+        try {
+          await pipeline(
+            Readable.fromWeb(res.body as Parameters<typeof Readable.fromWeb>[0]),
+            createWriteStream(dest),
+          );
+        } catch (e) {
+          // Don't leave a truncated .mp4 behind that looks like a good download.
+          try {
+            rmSync(dest, { force: true });
+          } catch {
+            // best-effort (e.g. dest is a directory and was never written)
+          }
+          if (dlController.signal.aborted) {
+            throw new Error("Video download timed out after 300s; the partial file was removed.");
+          }
+          throw e;
+        }
       } finally {
         clearTimeout(dlTimer);
       }
@@ -2423,11 +2442,15 @@ interface McpRecordingSession {
   maxTimer: ReturnType<typeof setTimeout>;
   /** Memoized finish so stop / auto-stop / abort can't race each other. */
   finishing: Promise<Json> | null;
+  /** Which finish won the race: a later abort must not claim to discard an upload. */
+  finishMode?: "stop" | "abort";
 }
 
 let activeSession: McpRecordingSession | null = null;
 /** Result of a max-duration auto-stop, held for the next stop_recording call. */
 let autoStoppedResult: Json | null = null;
+/** Why a max-duration auto-stop failed to upload, held for the next stop/abort call. */
+let autoStoppedError: string | null = null;
 
 /** Append a mark. Defaults to the live recording clock; pass `atMs` to backdate
  *  it to an explicit point on the timeline (add_marker's `atSeconds`). */
@@ -2461,6 +2484,7 @@ function buildVerificationNote(session: McpRecordingSession): string {
 /** Close the browser, upload the capture (unless aborting), clean up. */
 function finishSession(session: McpRecordingSession, mode: "stop" | "abort"): Promise<Json> {
   if (session.finishing) return session.finishing;
+  session.finishMode = mode;
   session.finishing = (async () => {
     clearTimeout(session.maxTimer);
     try {
@@ -2768,7 +2792,12 @@ server.tool(
           .then((result) => {
             autoStoppedResult = result;
           })
-          .catch(() => {});
+          .catch((e: Error) => {
+            // Keep the reason: without it the next stop_recording would only say
+            // "no active session" and the failed upload would vanish silently.
+            autoStoppedError = e.message;
+            serverLog(`auto-stop upload failed: ${firstLine(e.message)}`);
+          });
       }, maxSec * 1000);
 
       // [auto] instrumentation marks alongside the agent's intent markers.
@@ -2793,6 +2822,7 @@ server.tool(
 
       activeSession = session;
       autoStoppedResult = null;
+      autoStoppedError = null;
       // AWAITED (changed in 0.8.5): the result reports the RESOLVED capture
       // source, which can only be read after navigation settles. The recording
       // is already running and the auto-stop rail is already armed, so this only
@@ -3241,12 +3271,24 @@ server.tool(
         return ok(await finishSession(activeSession, "stop"));
       } catch (e) {
         return fail((e as Error).message);
+      } finally {
+        // An auto-stop already in flight reports to THIS call (finishSession is
+        // memoized); don't replay its outcome on the next stop/abort.
+        autoStoppedResult = null;
+        autoStoppedError = null;
       }
     }
     if (autoStoppedResult) {
       const result = autoStoppedResult;
       autoStoppedResult = null;
       return ok({ ...result, note: "The session had already auto-stopped at its max duration; this is that upload." });
+    }
+    if (autoStoppedError) {
+      const message = autoStoppedError;
+      autoStoppedError = null;
+      return fail(
+        `The session auto-stopped at its max duration, but uploading the capture failed: ${message}. Nothing was uploaded and the capture is gone; start a new session to record again.`,
+      );
     }
     return fail("no active recording session — call start_recording first.");
   },
@@ -3311,12 +3353,32 @@ server.tool(
           note: "The session had already auto-stopped and uploaded before this abort; the recording exists (delete it from the library if unwanted).",
         });
       }
+      if (autoStoppedError) {
+        autoStoppedError = null;
+        return ok({
+          aborted: true,
+          note: "The session had already auto-stopped and its upload failed, so nothing was uploaded.",
+        });
+      }
       return fail("no active recording session.");
     }
+    const session = activeSession;
     try {
-      await finishSession(activeSession, "abort");
+      // finishSession is memoized: if a stop (stop_recording or the max-duration
+      // auto-stop) is already uploading, this call joins THAT upload instead of
+      // discarding anything, so report what actually happened.
+      if (session.finishing && session.finishMode === "stop") {
+        const result = await session.finishing;
+        autoStoppedResult = null;
+        return ok({
+          ...result,
+          note: "The session was already stopping and uploading when abort was called, so it could not be discarded; the recording exists (delete it from the library if unwanted).",
+        });
+      }
+      await finishSession(session, "abort");
       return ok({ aborted: true, note: "Session discarded — nothing was uploaded." });
     } catch (e) {
+      autoStoppedError = null;
       return fail((e as Error).message);
     }
   },
